@@ -44,6 +44,7 @@ public final class StayFocusedOverlayManager {
     private static final long TIMER_TICK_INTERVAL_MS = 500L;
     private static final long TYPEWRITER_INTERVAL_MS = 34L;
     private static final long FALLBACK_ACTIVITY_COOLDOWN_MS = 4000L;
+    private static final long MAIN_ACTIVITY_LAUNCH_VERIFY_DELAY_MS = 850L;
 
     private static final int COLOR_BACKDROP = Color.parseColor("#0d0d0d");
     private static final int COLOR_CARD_BG = Color.parseColor("#111114");
@@ -89,6 +90,9 @@ public final class StayFocusedOverlayManager {
     private static String typewriterFullText = "";
     private static int typewriterCharOffset = 0;
     private static volatile long lastFallbackActivityLaunchMs = 0L;
+    private static String guidedAutoLaunchAttemptKey = "";
+    private static boolean guidedLaunchBlockedFallbackVisible = false;
+    private static Runnable pendingLaunchVerifyRunnable = null;
 
     private static final Runnable TYPEWRITER_RUNNABLE = new Runnable() {
         @Override
@@ -242,6 +246,85 @@ public final class StayFocusedOverlayManager {
     public static boolean shouldAutoBringMainActivityToFront() {
         return "guided_views".equals(CallGuardState.stepType)
             && "guided_views".equals(CallGuardState.activeStepStatus);
+    }
+
+    private static String buildGuidedStepKey() {
+        return CallGuardState.lockGeneration
+            + "|" + CallGuardState.activeCallId
+            + "|" + CallGuardState.currentStepIndex
+            + "|" + CallGuardState.activeStepStatus;
+    }
+
+    public static boolean hasAttemptedGuidedAutoLaunch() {
+        if (!shouldAutoBringMainActivityToFront()) {
+            return false;
+        }
+        return buildGuidedStepKey().equals(guidedAutoLaunchAttemptKey);
+    }
+
+    public static void markGuidedAutoLaunchAttempted() {
+        if (shouldAutoBringMainActivityToFront()) {
+            guidedAutoLaunchAttemptKey = buildGuidedStepKey();
+        }
+    }
+
+    public static void clearGuidedLaunchBlockedFallback() {
+        guidedLaunchBlockedFallbackVisible = false;
+    }
+
+    public static void cancelMainActivityLaunchVerification() {
+        runOnMainThread(new Runnable() {
+            @Override
+            public void run() {
+                if (pendingLaunchVerifyRunnable != null) {
+                    MAIN_HANDLER.removeCallbacks(pendingLaunchVerifyRunnable);
+                    pendingLaunchVerifyRunnable = null;
+                }
+            }
+        });
+    }
+
+    public static void scheduleMainActivityLaunchVerification(Context context) {
+        if (context == null) return;
+        final Context appContext = context.getApplicationContext();
+        final long expectedGen = CallGuardState.lockGeneration;
+        final String expectedCallId = CallGuardState.activeCallId != null ? CallGuardState.activeCallId : "";
+        runOnMainThread(new Runnable() {
+            @Override
+            public void run() {
+                if (pendingLaunchVerifyRunnable != null) {
+                    MAIN_HANDLER.removeCallbacks(pendingLaunchVerifyRunnable);
+                    pendingLaunchVerifyRunnable = null;
+                }
+                Runnable verify = new Runnable() {
+                    @Override
+                    public void run() {
+                        pendingLaunchVerifyRunnable = null;
+                        if (CallGuardState.lockGeneration != expectedGen) return;
+                        String currentCallId = CallGuardState.activeCallId != null ? CallGuardState.activeCallId : "";
+                        if (!expectedCallId.equals(currentCallId)) return;
+
+                        if (CallGuardState.isCallLocked
+                            && !CallGuardState.isPreview
+                            && !CallGuardState.isMainUiVisible
+                            && !CallGuardState.isIncomingCallActivityVisible
+                            && !CallGuardState.isWhitelistBypassActive()) {
+                            CallGuardState.guidedViewsTransitionUntilMs = 0L;
+                            guidedLaunchBlockedFallbackVisible = true;
+                            lastRenderedSnapshotKey = "";
+                            StayFocusedCallService.postReturnToFocusFlowNotification(appContext);
+                            if (canDrawOverlays(appContext)) {
+                                showOverlayOnMainThread(appContext);
+                            } else {
+                                IncomingCallActivity.launchFromBackground(appContext);
+                            }
+                        }
+                    }
+                };
+                pendingLaunchVerifyRunnable = verify;
+                MAIN_HANDLER.postDelayed(verify, MAIN_ACTIVITY_LAUNCH_VERIFY_DELAY_MS);
+            }
+        });
     }
 
     public static void showOverlay(Context context) {
@@ -512,6 +595,12 @@ public final class StayFocusedOverlayManager {
         if (!CallGuardState.isCallLocked) {
             resetTypewriterMemory();
             whitelistedAppsExpanded = false;
+            guidedAutoLaunchAttemptKey = "";
+            guidedLaunchBlockedFallbackVisible = false;
+            if (pendingLaunchVerifyRunnable != null) {
+                MAIN_HANDLER.removeCallbacks(pendingLaunchVerifyRunnable);
+                pendingLaunchVerifyRunnable = null;
+            }
             hideWhitelistReturnPillOnMainThread(appContext);
         }
         View view = overlayView;
@@ -585,7 +674,16 @@ public final class StayFocusedOverlayManager {
                     IncomingCallActivity.launchFromBackground(appContext);
                 } else if (shouldAutoBringMainActivityToFront()) {
                     CallGuardState.guidedViewsTransitionUntilMs = SystemClock.elapsedRealtime() + 3500L;
-                    bringMainActivityToFront(appContext);
+                    markGuidedAutoLaunchAttempted();
+                    if (bringMainActivityToFront(appContext)) {
+                        scheduleMainActivityLaunchVerification(appContext);
+                    } else {
+                        CallGuardState.guidedViewsTransitionUntilMs = 0L;
+                        guidedLaunchBlockedFallbackVisible = true;
+                        lastRenderedSnapshotKey = "";
+                        StayFocusedCallService.postReturnToFocusFlowNotification(appContext);
+                        showOverlayOnMainThread(appContext);
+                    }
                 } else {
                     showOverlayOnMainThread(appContext);
                 }
@@ -683,7 +781,8 @@ public final class StayFocusedOverlayManager {
             + "|" + CallGuardState.timerTargetSec
             + "|" + CallGuardState.timerStartedAt
             + "|" + CallGuardState.isPreview
-            + "|" + CallGuardState.whitelistedAppsJson;
+            + "|" + CallGuardState.whitelistedAppsJson
+            + "|" + guidedLaunchBlockedFallbackVisible;
     }
 
     private static void renderOverlayContentOnMainThread(final Context appContext) {
@@ -1386,6 +1485,29 @@ public final class StayFocusedOverlayManager {
         LinearLayout card,
         boolean alreadyInGuidedMode
     ) {
+        if (alreadyInGuidedMode && guidedLaunchBlockedFallbackVisible) {
+            TextView blockedBanner = new TextView(appContext);
+            blockedBanner.setText(
+                "باز شدن خودکار FocusFlow توسط سیستم محدود شد. نوتیفیکیشن «ورود به FocusFlow» در بالای صفحه ارسال شد — روی نوتیفیکیشن ضربه بزنید."
+            );
+            blockedBanner.setTextColor(COLOR_AMBER);
+            blockedBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            blockedBanner.setTypeface(Typeface.DEFAULT_BOLD);
+            blockedBanner.setLineSpacing(dp(appContext, 3), 1.2f);
+            blockedBanner.setPadding(dp(appContext, 12), dp(appContext, 10), dp(appContext, 12), dp(appContext, 10));
+            GradientDrawable bannerBg = new GradientDrawable();
+            bannerBg.setColor(COLOR_AMBER_BG);
+            bannerBg.setCornerRadius(dp(appContext, 10));
+            bannerBg.setStroke(dp(appContext, 1), COLOR_AMBER_BORDER);
+            blockedBanner.setBackground(bannerBg);
+            LinearLayout.LayoutParams bannerP = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            bannerP.bottomMargin = dp(appContext, 10);
+            card.addView(blockedBanner, bannerP);
+        }
+
         Button enterBtn = createStyledButton(
             appContext,
             "ورود به صفحات مجاز FocusFlow",
@@ -1405,7 +1527,7 @@ public final class StayFocusedOverlayManager {
         ));
 
         TextView fallbackNote = new TextView(appContext);
-        fallbackNote.setText("در صورت باز نشدن خودکار، از نوتیفیکیشن بالای صفحه وارد FocusFlow شوید");
+        fallbackNote.setText("در صورت باز نشدن خودکار، از نوتیفیکیشن «ورود به FocusFlow» بالای صفحه وارد شوید");
         fallbackNote.setTextColor(COLOR_TEXT_MUTED);
         fallbackNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         fallbackNote.setGravity(Gravity.CENTER);
@@ -1794,6 +1916,7 @@ public final class StayFocusedOverlayManager {
     private static void handleEnterGuidedViewsClick(Context appContext) {
         CallGuardState.activeStepStatus = "guided_views";
         CallGuardState.guidedViewsTransitionUntilMs = SystemClock.elapsedRealtime() + 3500L;
+        markGuidedAutoLaunchAttempted();
         CallGuardState.persist(appContext);
 
         try {
@@ -1807,11 +1930,28 @@ public final class StayFocusedOverlayManager {
 
         // CRITICAL: remove focusable overlay BEFORE launching MainActivity so window focus isn't stolen
         hideOverlayOnMainThread(appContext);
-        bringMainActivityToFront(appContext);
+        if (bringMainActivityToFront(appContext)) {
+            scheduleMainActivityLaunchVerification(appContext);
+        } else {
+            CallGuardState.guidedViewsTransitionUntilMs = 0L;
+            guidedLaunchBlockedFallbackVisible = true;
+            lastRenderedSnapshotKey = "";
+            StayFocusedCallService.postReturnToFocusFlowNotification(appContext);
+            if (canDrawOverlays(appContext)) {
+                showOverlayOnMainThread(appContext);
+            } else {
+                IncomingCallActivity.launchFromBackground(appContext);
+            }
+        }
     }
 
     private static void handleCompleteStepClick(Context appContext) {
         CallRingtoneController.stop(appContext);
+        CallGuardState.guidedViewsTransitionUntilMs = 0L;
+        guidedLaunchBlockedFallbackVisible = false;
+        guidedAutoLaunchAttemptKey = "";
+        cancelMainActivityLaunchVerification();
+        StayFocusedCallService.cancelReturnToFocusFlowNotification(appContext);
 
         String completedCallId = CallGuardState.activeCallId;
         int completedStepIndex = CallGuardState.currentStepIndex;
@@ -2040,6 +2180,31 @@ public final class StayFocusedOverlayManager {
             optionsBundle = opts.toBundle();
         }
 
+        if (canDrawOverlays(appContext)) {
+            try {
+                appContext.startActivity(launchIntent);
+                return true;
+            } catch (Throwable ignored) {}
+
+            try {
+                PendingIntent pendingIntent = PendingIntent.getActivity(
+                    appContext,
+                    1949,
+                    launchIntent,
+                    piFlags,
+                    optionsBundle
+                );
+                if (optionsBundle != null) {
+                    pendingIntent.send(appContext, 0, null, null, null, null, optionsBundle);
+                } else {
+                    pendingIntent.send();
+                }
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
         try {
             PendingIntent pendingIntent = PendingIntent.getActivity(
                 appContext,
@@ -2056,11 +2221,7 @@ public final class StayFocusedOverlayManager {
             return true;
         } catch (Throwable err) {
             try {
-                if (optionsBundle != null) {
-                    appContext.startActivity(launchIntent, optionsBundle);
-                } else {
-                    appContext.startActivity(launchIntent);
-                }
+                appContext.startActivity(launchIntent);
                 return true;
             } catch (Throwable ignored) {
                 return false;

@@ -1824,14 +1824,24 @@ public class IncomingCallActivity extends Activity {
     private void launchMainActivityAndFinish() {
         Context appContext = getApplicationContext();
         CallGuardState.guidedViewsTransitionUntilMs = SystemClock.elapsedRealtime() + 3500L;
+        StayFocusedOverlayManager.markGuidedAutoLaunchAttempted();
         StayFocusedOverlayManager.hideOverlay(appContext);
-        StayFocusedOverlayManager.bringMainActivityToFront(appContext);
+        if (StayFocusedOverlayManager.bringMainActivityToFront(appContext)) {
+            StayFocusedOverlayManager.scheduleMainActivityLaunchVerification(appContext);
+        } else {
+            CallGuardState.guidedViewsTransitionUntilMs = 0L;
+            StayFocusedCallService.postReturnToFocusFlowNotification(appContext);
+        }
         finishCleanly();
     }
 
     private void handleCompleteStepClick() {
         Context appContext = getApplicationContext();
         CallRingtoneController.stop(appContext);
+        CallGuardState.guidedViewsTransitionUntilMs = 0L;
+        StayFocusedOverlayManager.cancelMainActivityLaunchVerification();
+        StayFocusedOverlayManager.clearGuidedLaunchBlockedFallback();
+        StayFocusedCallService.cancelReturnToFocusFlowNotification(appContext);
 
         String completedCallId = CallGuardState.activeCallId;
         int completedStepIndex = CallGuardState.currentStepIndex;

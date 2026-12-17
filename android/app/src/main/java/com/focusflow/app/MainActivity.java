@@ -63,6 +63,10 @@ public class MainActivity extends BridgeActivity {
         syncCallWindowFlags();
 
         Context appCtx = getApplicationContext();
+        CallGuardState.guidedViewsTransitionUntilMs = 0L;
+        StayFocusedOverlayManager.cancelMainActivityLaunchVerification();
+        StayFocusedOverlayManager.clearGuidedLaunchBlockedFallback();
+        StayFocusedCallService.cancelReturnToFocusFlowNotification(appCtx);
         StayFocusedOverlayManager.hideWhitelistReturnPill(appCtx);
         StayFocusedOverlayManager.hideOverlay(appCtx);
 

@@ -32,8 +32,10 @@ public class StayFocusedCallService extends Service {
     private static final String LEGACY_CHANNEL_ID = "focusflow_call_fgs_channel";
     private static final String CHANNEL_ID = "focusflow_call_fgs_silent";
     private static final String INCOMING_CALL_CHANNEL_ID = "focusflow_call_incoming_fgs";
+    private static final String RETURN_TO_APP_CHANNEL_ID = "focusflow_call_return_high";
     private static final String CALL_TRIGGER_CHANNEL_ID = "focusflow_call_enforcer";
     private static final int NOTIFICATION_ID = 1949999001;
+    private static final int RETURN_TO_FOCUSFLOW_NOTIF_ID = 1949999002;
     private static final int CALL_NOTIFICATION_ID_MIN = 1950000000;
     private static final int LEGACY_URGENT_RETURN_NOTIF_ID = 1990000000;
     private static final int SELF_RESTART_REQUEST_CODE = 1949999009;
@@ -114,14 +116,25 @@ public class StayFocusedCallService extends Service {
                         StayFocusedOverlayManager.showOverlay(appCtx);
                     }
                 } else if (StayFocusedOverlayManager.shouldAutoBringMainActivityToFront()) {
-                    if (!CallGuardState.isMainUiResumed && !keyguardLocked) {
+                    if (keyguardLocked || !canOverlay) {
                         if (nowRt - lastAutoBringToFrontMs >= AUTO_RELAUNCH_COOLDOWN_MS) {
                             lastAutoBringToFrontMs = nowRt;
-                            CallGuardState.guidedViewsTransitionUntilMs = nowRt + 3500L;
-                            StayFocusedOverlayManager.hideOverlay(appCtx);
-                            StayFocusedOverlayManager.bringMainActivityToFront(appCtx);
+                            IncomingCallActivity.launchFromBackground(appCtx);
                         }
-                    } else if (canOverlay && !keyguardLocked) {
+                    } else if (!CallGuardState.isMainUiResumed
+                        && !StayFocusedOverlayManager.hasAttemptedGuidedAutoLaunch()) {
+                        StayFocusedOverlayManager.markGuidedAutoLaunchAttempted();
+                        lastAutoBringToFrontMs = nowRt;
+                        CallGuardState.guidedViewsTransitionUntilMs = nowRt + 1200L;
+                        StayFocusedOverlayManager.hideOverlay(appCtx);
+                        if (StayFocusedOverlayManager.bringMainActivityToFront(appCtx)) {
+                            StayFocusedOverlayManager.scheduleMainActivityLaunchVerification(appCtx);
+                        } else {
+                            CallGuardState.guidedViewsTransitionUntilMs = 0L;
+                            postReturnToFocusFlowNotification(appCtx);
+                            StayFocusedOverlayManager.showOverlay(appCtx);
+                        }
+                    } else {
                         StayFocusedOverlayManager.showOverlay(appCtx);
                     }
                 } else if (keyguardLocked || !canOverlay) {
@@ -623,6 +636,112 @@ public class StayFocusedCallService extends Service {
         return notification;
     }
 
+    private static void ensureReturnToFocusFlowChannel(Context context) {
+        if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        NotificationChannel existing = nm.getNotificationChannel(RETURN_TO_APP_CHANNEL_ID);
+        if (existing == null) {
+            NotificationChannel ch = new NotificationChannel(
+                RETURN_TO_APP_CHANNEL_ID,
+                "ورود فوری به FocusFlow در زمان تماس",
+                NotificationManager.IMPORTANCE_HIGH
+            );
+            ch.setDescription("نوتیفیکیشن بازگشت مستقیم به صفحات مجاز FocusFlow هنگام مسدود شدن باز شدن خودکار");
+            ch.setSound(null, null);
+            ch.enableVibration(false);
+            ch.setVibrationPattern(null);
+            ch.enableLights(true);
+            ch.setShowBadge(true);
+            ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            nm.createNotificationChannel(ch);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    public static void postReturnToFocusFlowNotification(Context context) {
+        if (context == null) return;
+        Context appContext = context.getApplicationContext();
+        try {
+            NotificationManager nm = (NotificationManager) appContext.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+
+            ensureReturnToFocusFlowChannel(appContext);
+
+            Intent launchIntent = new Intent(appContext, MainActivity.class);
+            launchIntent.setAction("com.focusflow.app.ACTION_RETURN_TO_FOCUSFLOW");
+            launchIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP
+            );
+
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+
+            Bundle optionsBundle = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ActivityOptions opts = ActivityOptions.makeBasic();
+                opts.setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                );
+                optionsBundle = opts.toBundle();
+            }
+
+            PendingIntent pendingIntent = optionsBundle != null
+                ? PendingIntent.getActivity(appContext, 1953, launchIntent, piFlags, optionsBundle)
+                : PendingIntent.getActivity(appContext, 1953, launchIntent, piFlags);
+
+            int iconRes = appContext.getApplicationInfo().icon;
+            if (iconRes == 0) {
+                iconRes = android.R.drawable.ic_lock_idle_alarm;
+            }
+
+            String scenarioTitle = CallGuardState.activeTitle != null && !CallGuardState.activeTitle.trim().isEmpty()
+                ? CallGuardState.activeTitle.trim()
+                : CallGuardState.DEFAULT_TITLE;
+
+            Notification.Builder builder;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder = new Notification.Builder(appContext, RETURN_TO_APP_CHANNEL_ID);
+            } else {
+                builder = new Notification.Builder(appContext);
+                builder.setPriority(Notification.PRIORITY_HIGH);
+                builder.setSound(null);
+                builder.setVibrate(null);
+            }
+
+            builder
+                .setContentTitle("ورود به FocusFlow")
+                .setContentText("برای ورود به صفحات مجاز («" + scenarioTitle + "») ضربه بزنید.")
+                .setSmallIcon(iconRes)
+                .setOnlyAlertOnce(true)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent);
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                builder.setCategory(Notification.CATEGORY_REMINDER);
+                builder.setVisibility(Notification.VISIBILITY_PUBLIC);
+            }
+
+            nm.notify(RETURN_TO_FOCUSFLOW_NOTIF_ID, builder.build());
+        } catch (Throwable ignored) {}
+    }
+
+    public static void cancelReturnToFocusFlowNotification(Context context) {
+        if (context == null) return;
+        try {
+            NotificationManager nm = (NotificationManager) context
+                .getApplicationContext()
+                .getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(RETURN_TO_FOCUSFLOW_NOTIF_ID);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     public static void cancelServiceNotifications(Context context) {
         cancelInternal(context, false);
     }
@@ -638,6 +757,7 @@ public class StayFocusedCallService extends Service {
             if (nm == null) return;
 
             nm.cancel(NOTIFICATION_ID);
+            nm.cancel(RETURN_TO_FOCUSFLOW_NOTIF_ID);
             nm.cancel(LEGACY_URGENT_RETURN_NOTIF_ID);
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -651,10 +771,12 @@ public class StayFocusedCallService extends Service {
                             ? n.getChannelId()
                             : null;
                         boolean isServiceNotif = id == NOTIFICATION_ID
+                            || id == RETURN_TO_FOCUSFLOW_NOTIF_ID
                             || id == LEGACY_URGENT_RETURN_NOTIF_ID
                             || LEGACY_CHANNEL_ID.equals(chId)
                             || CHANNEL_ID.equals(chId)
-                            || INCOMING_CALL_CHANNEL_ID.equals(chId);
+                            || INCOMING_CALL_CHANNEL_ID.equals(chId)
+                            || RETURN_TO_APP_CHANNEL_ID.equals(chId);
                         boolean isCallTriggerNotif = includeScheduledCallNotifications
                             && (id >= CALL_NOTIFICATION_ID_MIN || CALL_TRIGGER_CHANNEL_ID.equals(chId));
                         if (isServiceNotif || isCallTriggerNotif) {

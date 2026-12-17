@@ -218,8 +218,15 @@ public class StayFocusedPlugin extends Plugin {
         }
 
         CallGuardState.guidedViewsTransitionUntilMs = SystemClock.elapsedRealtime() + 3500L;
+        StayFocusedOverlayManager.markGuidedAutoLaunchAttempted();
         StayFocusedOverlayManager.hideOverlay(context);
         boolean launched = StayFocusedOverlayManager.bringMainActivityToFront(context);
+        if (!launched) {
+            CallGuardState.guidedViewsTransitionUntilMs = 0L;
+            StayFocusedOverlayManager.enforceIfLocked(context);
+        } else if (CallGuardState.isCallLocked && !CallGuardState.isPreview) {
+            StayFocusedOverlayManager.scheduleMainActivityLaunchVerification(context);
+        }
         resolveLaunch(call, launched, launched ? null : "launch_failed");
     }
 
