@@ -20,20 +20,17 @@ import { confirmAndDelete } from "@/lib/store";
 import { useThemeStyles } from "@/lib/useThemeStyles";
 import { addDays, getGregorianToday, toPersianDigits, toShamsiShort } from "@/lib/shamsi";
 import {
+  DailyMorningCheckIn,
   SLEEP_DATA_UPDATED_EVENT,
-  SleepExperimentGroup,
+  SleepDailyCheckInStore,
   SleepLog,
   SleepStore,
-  classifySleepExperimentGroup,
   computeSleepExperimentCorrelation,
-  computeWakeTimeFromBedtimeAndDuration,
-  findMatchingNightLogForQuickSave,
+  findImportedSleepLogForDate,
   formatSleepDurationCompact,
   formatSleepDurationPersian,
-  normalizeHHmm,
   parseAutomateSleepPayload,
   parseSleepAsAndroidCsv,
-  parseSleepDurationInput,
 } from "@/lib/sleepTracking";
 import {
   SleepAsAndroidNativeSyncResult,
@@ -42,10 +39,10 @@ import {
 import ReactionTimeTest, { ReactionTimeTestResult } from "@/components/sleep/ReactionTimeTest";
 
 const SOURCE_LABELS: Record<SleepLog["source"], string> = {
-  manual: "ثبت دستی",
+  manual: "ثبت قدیمی",
   sleep_as_android_provider: "Sleep as Android",
-  sleep_as_android_csv: "CSV",
-  automate: "Automate",
+  sleep_as_android_csv: "CSV Sleep as Android",
+  automate: "Automate (Sleep as Android)",
   health_connect: "Health Connect",
 };
 
@@ -58,91 +55,77 @@ export default function SleepView() {
   const subSurfaceBg = isDark ? "rgba(255,255,255,0.025)" : "rgba(15,23,42,0.025)";
 
   const [logs, setLogs] = useState<SleepLog[]>(() => SleepStore.list());
+  const [pendingCheckIns, setPendingCheckIns] = useState<DailyMorningCheckIn[]>(() =>
+    SleepDailyCheckInStore.list()
+  );
   const [selectedDate, setSelectedDate] = useState<string>(() => getGregorianToday());
 
-  // Morning check-in form state
-  const [bedtime, setBedtime] = useState<string>("23:30");
-  const [durationInput, setDurationInput] = useState<string>("6:30");
-  const [applyManualTiming, setApplyManualTiming] = useState<boolean>(false);
+  // Daily manual metrics NOT present in Sleep as Android
   const [sleepLatencyInput, setSleepLatencyInput] = useState<string>("");
   const [morningAlertness, setMorningAlertness] = useState<number>(7);
-  const [groupOverride, setGroupOverride] = useState<"auto" | SleepExperimentGroup>("auto");
   const [noteText, setNoteText] = useState<string>("");
   const [pvtDraft, setPvtDraft] = useState<ReactionTimeTestResult | null>(null);
 
-  // 1-Click native pull & CSV fallback state
+  // 1-Click native pull & Sleep as Android CSV/Automate import state
   const [isSyncingNative, setIsSyncingNative] = useState<boolean>(false);
   const [showCsvFallback, setShowCsvFallback] = useState<boolean>(false);
   const [rawImportText, setRawImportText] = useState<string>("");
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const refreshLogs = useCallback(() => {
+  const refreshAll = useCallback(() => {
     setLogs(SleepStore.list());
+    setPendingCheckIns(SleepDailyCheckInStore.list());
   }, []);
 
   useEffect(() => {
-    window.addEventListener(SLEEP_DATA_UPDATED_EVENT, refreshLogs);
-    window.addEventListener("focusflow-data-changed", refreshLogs);
-    window.addEventListener("focusflow-db-synced", refreshLogs);
+    window.addEventListener(SLEEP_DATA_UPDATED_EVENT, refreshAll);
+    window.addEventListener("focusflow-data-changed", refreshAll);
+    window.addEventListener("focusflow-db-synced", refreshAll);
     return () => {
-      window.removeEventListener(SLEEP_DATA_UPDATED_EVENT, refreshLogs);
-      window.removeEventListener("focusflow-data-changed", refreshLogs);
-      window.removeEventListener("focusflow-db-synced", refreshLogs);
+      window.removeEventListener(SLEEP_DATA_UPDATED_EVENT, refreshAll);
+      window.removeEventListener("focusflow-data-changed", refreshAll);
+      window.removeEventListener("focusflow-db-synced", refreshAll);
     };
-  }, [refreshLogs]);
+  }, [refreshAll]);
 
-  const parsedDuration = useMemo(() => parseSleepDurationInput(durationInput), [durationInput]);
-  const normalizedBedtime = useMemo(() => normalizeHHmm(bedtime, ""), [bedtime]);
-  const computedWakeTime = useMemo(() => {
-    if (!normalizedBedtime || !parsedDuration) return "—";
-    return computeWakeTimeFromBedtimeAndDuration(normalizedBedtime, parsedDuration);
-  }, [normalizedBedtime, parsedDuration]);
-
-  const existingNightForDate = useMemo(
-    () => findMatchingNightLogForQuickSave(logs, selectedDate, normalizedBedtime || undefined),
-    [logs, selectedDate, normalizedBedtime]
+  const importedNightForDate = useMemo(
+    () => findImportedSleepLogForDate(logs, selectedDate),
+    [logs, selectedDate]
   );
 
-  // Hydrate check-in fields when switching dates or finding an existing record
+  const pendingCheckInForDate = useMemo(
+    () => pendingCheckIns.find((c) => c.date === selectedDate) || null,
+    [pendingCheckIns, selectedDate]
+  );
+
+  // Hydrate daily manual fields when switching date or when Sleep as Android / pending state changes
   useEffect(() => {
-    if (existingNightForDate) {
-      setBedtime(existingNightForDate.bedtime);
-      setDurationInput(formatSleepDurationCompact(existingNightForDate.durationMinutes));
-      setApplyManualTiming(false);
-      setMorningAlertness(existingNightForDate.morningAlertness);
+    if (importedNightForDate) {
+      setMorningAlertness(importedNightForDate.morningAlertness);
       setSleepLatencyInput(
-        existingNightForDate.sleepLatencyMinutes !== undefined
-          ? String(existingNightForDate.sleepLatencyMinutes)
+        importedNightForDate.sleepLatencyMinutes !== undefined
+          ? String(importedNightForDate.sleepLatencyMinutes)
           : ""
       );
-      setGroupOverride("auto");
+      setNoteText("");
+      setPvtDraft(null);
+    } else if (pendingCheckInForDate) {
+      setMorningAlertness(pendingCheckInForDate.morningAlertness);
+      setSleepLatencyInput(
+        pendingCheckInForDate.sleepLatencyMinutes !== undefined
+          ? String(pendingCheckInForDate.sleepLatencyMinutes)
+          : ""
+      );
+      setNoteText("");
       setPvtDraft(null);
     } else {
-      setApplyManualTiming(true);
       setSleepLatencyInput("");
       setMorningAlertness(7);
-      setGroupOverride("auto");
+      setNoteText("");
       setPvtDraft(null);
     }
-  }, [selectedDate, existingNightForDate?.id]);
-
-  const previewDurationMinutes =
-    existingNightForDate && !applyManualTiming
-      ? existingNightForDate.durationMinutes
-      : parsedDuration;
-
-  const previewWakeTime =
-    existingNightForDate && !applyManualTiming
-      ? existingNightForDate.wakeTime
-      : computedWakeTime;
-
-  const autoGroup = useMemo(() => {
-    if (!previewDurationMinutes) return "other" as SleepExperimentGroup;
-    return classifySleepExperimentGroup(previewDurationMinutes);
-  }, [previewDurationMinutes]);
-
-  const effectiveGroup = groupOverride === "auto" ? autoGroup : groupOverride;
+  }, [selectedDate, importedNightForDate?.id, pendingCheckInForDate?.id]);
 
   const correlation = useMemo(() => computeSleepExperimentCorrelation({ logs }), [logs]);
 
@@ -152,7 +135,7 @@ export default function SleepView() {
     setFeedback(null);
     try {
       const res: SleepAsAndroidNativeSyncResult = await syncFromSleepAsAndroidNative();
-      setLogs(SleepStore.list());
+      refreshAll();
       if (res.status === "ok") {
         setFeedback({
           ok: true,
@@ -166,7 +149,7 @@ export default function SleepView() {
       } else if (res.status === "app_not_installed") {
         setFeedback({
           ok: false,
-          text: "اپلیکیشن Sleep as Android روی این دستگاه نصب نیست. می‌توانید از بخش ایمپورت CSV در پایین استفاده کنید.",
+          text: "اپلیکیشن Sleep as Android روی این دستگاه نصب نیست. می‌توانید از بخش ایمپورت CSV خروجی Sleep as Android استفاده کنید.",
         });
       } else if (res.status === "web_runtime") {
         setFeedback({
@@ -190,111 +173,89 @@ export default function SleepView() {
     }
   };
 
-  const parseLatencyMinutes = (): number | undefined => {
+  const parseLatencyMinutes = (): { valid: boolean; value: number | undefined } => {
     const trimmed = sleepLatencyInput.trim();
-    if (!trimmed) return undefined;
-    const val = Math.round(Number(trimmed.replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))));
-    if (!Number.isFinite(val) || val < 0 || val > 360) return undefined;
-    return val;
+    if (!trimmed) return { valid: true, value: undefined };
+    const english = trimmed.replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)));
+    const val = Math.round(Number(english));
+    if (!Number.isFinite(val) || val < 0 || val > 360) {
+      return { valid: false, value: undefined };
+    }
+    return { valid: true, value: val };
   };
 
-  const handleSaveMorningCheckIn = (e: React.FormEvent) => {
+  const handleSaveDailyCheckIn = (e: React.FormEvent) => {
     e.preventDefault();
-    const needsManualTiming = !existingNightForDate || applyManualTiming;
-
-    if (needsManualTiming && !normalizedBedtime) {
-      setFeedback({ ok: false, text: "ساعت به خواب رفتن باید در قالب ۲۳:۳۰ باشد." });
-      return;
-    }
-    if (needsManualTiming && (!parsedDuration || parsedDuration <= 0)) {
+    const parsedLatency = parseLatencyMinutes();
+    if (!parsedLatency.valid) {
       setFeedback({
         ok: false,
-        text: "مدت خواب نامعتبر است (مثال: ۶:۳۰، ۶.۵ یا ۳۹۰ دقیقه).",
+        text: "مدت زمان تا به خواب رفتن باید عددی بین ۰ تا ۳۶۰ دقیقه باشد.",
       });
       return;
     }
 
-    const latencyMinutes = parseLatencyMinutes();
-    if (sleepLatencyInput.trim() && latencyMinutes === undefined) {
-      setFeedback({
-        ok: false,
-        text: "زمان تا به خواب رفتن باید عددی بین ۰ تا ۳۶۰ دقیقه باشد.",
-      });
-      return;
-    }
-
-    const saved = SleepStore.saveMorningCheckIn({
+    const res = SleepStore.saveDailyCheckIn({
       date: selectedDate,
-      bedtime: needsManualTiming ? normalizedBedtime : undefined,
-      wakeTime:
-        needsManualTiming && computedWakeTime !== "—" ? computedWakeTime : undefined,
-      durationMinutes: needsManualTiming && parsedDuration ? parsedDuration : undefined,
-      applyManualTiming: Boolean(existingNightForDate && applyManualTiming),
-      sleepLatencyMinutes: latencyMinutes,
+      sleepLatencyMinutes: parsedLatency.value ?? null,
       morningAlertness,
       reactionTimeAvgMs: pvtDraft?.avgMs,
       reactionTimeBestMs: pvtDraft?.bestMs,
       reactionTimeLapses: pvtDraft?.lapses,
-      experimentGroup: groupOverride,
       note: noteText.trim() || undefined,
     });
 
-    if (!saved) {
-      setFeedback({ ok: false, text: "ذخیره اطلاعات صبحگاهی با خطا مواجه شد." });
+    if (!res) {
+      setFeedback({ ok: false, text: "ذخیره اطلاعات روزانه با خطا مواجه شد." });
       return;
     }
 
-    setLogs(SleepStore.list());
+    refreshAll();
     setNoteText("");
-    setApplyManualTiming(false);
-    setFeedback({
-      ok: true,
-      text: existingNightForDate
-        ? `چک‌این صبحگاهی (${toShamsiShort(saved.date)}) بدون ساخت ردیف تکراری روی رکورد ${SOURCE_LABELS[saved.source]} ادغام شد.`
-        : `رکورد خواب ${toShamsiShort(saved.date)} و وضعیت صبحگاهی با موفقیت ثبت شد.`,
-    });
+    if (res.status === "merged") {
+      setFeedback({
+        ok: true,
+        text: `معیارهای روزانه (${toShamsiShort(res.log.date)}) روی رکورد Sleep as Android ذخیره شد.`,
+      });
+    } else {
+      setFeedback({
+        ok: true,
+        text: `اطلاعات روزانه ${toShamsiShort(res.checkIn.date)} ذخیره شد و به‌محض دریافت از Sleep as Android روی رکورد خواب ادغام می‌شود.`,
+      });
+    }
   };
 
   const handleReactionTestComplete = useCallback(
     (result: ReactionTimeTestResult) => {
       setPvtDraft(result);
-      const latencyMinutes = parseLatencyMinutes();
-      const saved = SleepStore.saveMorningCheckIn({
+      const parsedLatency = parseLatencyMinutes();
+      const res = SleepStore.saveDailyCheckIn({
         date: selectedDate,
-        bedtime: existingNightForDate ? undefined : normalizedBedtime || "23:30",
-        durationMinutes: existingNightForDate ? undefined : parsedDuration || 390,
-        applyManualTiming: false,
-        sleepLatencyMinutes: latencyMinutes,
+        sleepLatencyMinutes: parsedLatency.valid ? parsedLatency.value : undefined,
         morningAlertness,
         reactionTimeAvgMs: result.avgMs,
         reactionTimeBestMs: result.bestMs,
         reactionTimeLapses: result.lapses,
-        experimentGroup: groupOverride,
       });
 
-      if (saved) {
-        setLogs(SleepStore.list());
+      if (res) {
+        refreshAll();
         setFeedback({
           ok: true,
-          text: `نتیجه تست واکنش مغز (${toPersianDigits(result.avgMs)} میلی‌ثانیه) روی شب ${toShamsiShort(saved.date)} ذخیره شد.`,
+          text:
+            res.status === "merged"
+              ? `نتیجه تاخیر واکنش صبحگاهی (${toPersianDigits(result.avgMs)} میلی‌ثانیه) روی رکورد Sleep as Android ذخیره شد.`
+              : `نتیجه تاخیر واکنش صبحگاهی (${toPersianDigits(result.avgMs)} میلی‌ثانیه) برای ${toShamsiShort(selectedDate)} در انتظار همگام‌سازی Sleep as Android ذخیره شد.`,
         });
       }
     },
-    [
-      existingNightForDate,
-      groupOverride,
-      morningAlertness,
-      normalizedBedtime,
-      parsedDuration,
-      selectedDate,
-      sleepLatencyInput,
-    ]
+    [morningAlertness, refreshAll, selectedDate, sleepLatencyInput]
   );
 
   const handleImportPayload = () => {
     const raw = rawImportText.trim();
     if (!raw) {
-      setFeedback({ ok: false, text: "ابتدا فایل CSV یا متن JSON را انتخاب یا جای‌گذاری کنید." });
+      setFeedback({ ok: false, text: "ابتدا فایل CSV یا متن خروجی Sleep as Android را انتخاب یا جای‌گذاری کنید." });
       return;
     }
 
@@ -325,11 +286,11 @@ export default function SleepView() {
     }
 
     const result = SleepStore.importLogs(parsedRes.logs);
-    setLogs(result.logs);
+    refreshAll();
     setRawImportText("");
     setFeedback({
       ok: true,
-      text: `${toPersianDigits(result.added)} شب جدید و ${toPersianDigits(result.updated)} شب به‌روزرسانی شد (${toPersianDigits(result.skipped)} تکراری بدون تغییر).`,
+      text: `${toPersianDigits(result.added)} شب جدید و ${toPersianDigits(result.updated)} شب از Sleep as Android به‌روزرسانی شد (${toPersianDigits(result.skipped)} تکراری بدون تغییر).`,
     });
   };
 
@@ -352,18 +313,34 @@ export default function SleepView() {
       `رکورد خواب ${toShamsiShort(log.date)} (${toPersianDigits(log.bedtime)})`,
       () => {
         SleepStore.delete(log.id);
-        setLogs(SleepStore.list());
+        refreshAll();
       }
     );
   };
 
-  const savedPvtForDate = existingNightForDate
-    ? {
-        avgMs: existingNightForDate.reactionTimeAvgMs,
-        bestMs: existingNightForDate.reactionTimeBestMs,
-        lapses: existingNightForDate.reactionTimeLapses,
+  const handleDeletePendingCheckIn = (checkIn: DailyMorningCheckIn) => {
+    confirmAndDelete(
+      `اطلاعات روزانه در انتظار همگام‌سازی ${toShamsiShort(checkIn.date)}`,
+      () => {
+        SleepDailyCheckInStore.deleteByDate(checkIn.date);
+        refreshAll();
       }
-    : pvtDraft;
+    );
+  };
+
+  const savedPvtForDate = importedNightForDate
+    ? {
+        avgMs: importedNightForDate.reactionTimeAvgMs,
+        bestMs: importedNightForDate.reactionTimeBestMs,
+        lapses: importedNightForDate.reactionTimeLapses,
+      }
+    : pendingCheckInForDate
+      ? {
+          avgMs: pendingCheckInForDate.reactionTimeAvgMs,
+          bestMs: pendingCheckInForDate.reactionTimeBestMs,
+          lapses: pendingCheckInForDate.reactionTimeLapses,
+        }
+      : pvtDraft;
 
   return (
     <div dir="rtl" className="space-y-6 pb-8">
@@ -379,11 +356,11 @@ export default function SleepView() {
                 <Moon className="h-4.5 w-4.5 text-indigo-400" />
               </div>
               <h1 className="text-lg sm:text-xl font-extrabold tracking-tight" style={{ color: fg }}>
-                خواب، ریکاوری و تست واکنش صبحگاهی
+                خواب، ریکاوری و چک‌این روزانه
               </h1>
             </div>
             <p className="text-xs leading-relaxed" style={{ color: fgMuted }}>
-              همگام‌سازی آفلاین ۱۰۰٪ با Sleep as Android · ثبت تاخیر به خواب رفتن و تست واکنش مغز (PVT) برای تحلیل ۲۸ روزه
+              ورود ساعت و داده‌های خواب فقط از Sleep as Android · ثبت دستی موارد خارج از Sleep as Android (دیلی واکنش صبحگاهی، دیوریشن به خواب رفتن و امتیاز سرحالی روز)
             </p>
           </div>
 
@@ -409,7 +386,7 @@ export default function SleepView() {
               style={{ borderColor: hairline, backgroundColor: subSurfaceBg, color: fgMuted }}
             >
               <FileSpreadsheet className="h-3.5 w-3.5 text-indigo-400" />
-              <span>ایمپورت CSV / جایگزین</span>
+              <span>ایمپورت خروجی Sleep as Android</span>
               {showCsvFallback ? (
                 <ChevronUp className="h-3.5 w-3.5" />
               ) : (
@@ -431,7 +408,7 @@ export default function SleepView() {
           </div>
         )}
 
-        {/* Secondary Collapsible CSV / Automate Fallback */}
+        {/* Secondary Collapsible Sleep as Android CSV / Automate Import */}
         {showCsvFallback && (
           <div
             className="rounded-xl border p-3.5 space-y-2.5"
@@ -439,7 +416,7 @@ export default function SleepView() {
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-bold" style={{ color: fg }}>
-                ایمپورت دستی خروجی Sleep as Android (CSV چندخطی و تک‌خطی) یا Automate (JSON)
+                ایمپورت فایل یا متن خروجی Sleep as Android (CSV چندخطی و تک‌خطی) یا پل Automate
               </span>
               <div>
                 <input
@@ -452,7 +429,7 @@ export default function SleepView() {
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium hover:bg-white/5 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium hover:bg-white/5 cursor-pointer whitespace-nowrap shrink-0"
                   style={{ borderColor: hairline, color: fg }}
                 >
                   <Upload className="h-3.5 w-3.5 text-indigo-400" />
@@ -480,7 +457,7 @@ export default function SleepView() {
               <button
                 type="button"
                 onClick={handleImportPayload}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 text-xs font-bold text-white transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 text-xs font-bold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Check className="h-3.5 w-3.5" />
                 <span>پردازش و ذخیره</span>
@@ -492,7 +469,7 @@ export default function SleepView() {
 
       {/* Main Split Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left/Right (RTL first): Morning Check-In & Reaction Time Test */}
+        {/* RTL First Column: Daily Manual Check-In (Non-Sleep-as-Android Fields Only) */}
         <section
           className="lg:col-span-5 rounded-2xl border p-4 sm:p-5 space-y-4"
           style={{ backgroundColor: surfaceBg, borderColor: hairline }}
@@ -500,12 +477,12 @@ export default function SleepView() {
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-bold flex items-center gap-2" style={{ color: fg }}>
               <Clock className="h-4 w-4 text-indigo-400" />
-              <span>چک‌این صبحگاهی و آزمایش واکنش</span>
+              <span>ثبت دستی معیارهای خارج از Sleep as Android</span>
             </h2>
             <button
               type="button"
               onClick={() => setSelectedDate(getGregorianToday())}
-              className="text-[11px] font-medium text-indigo-400 hover:underline cursor-pointer"
+              className="text-[11px] font-medium text-indigo-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
             >
               امروز
             </button>
@@ -544,88 +521,108 @@ export default function SleepView() {
             </div>
           </div>
 
-          {/* Existing Night Match Banner */}
-          {existingNightForDate && (
-            <div
-              className="rounded-xl border border-indigo-500/35 bg-indigo-500/8 p-3 space-y-2"
-            >
-              <div className="text-xs leading-relaxed" style={{ color: fg }}>
-                رکورد{" "}
-                <strong className="text-indigo-400">
-                  {SOURCE_LABELS[existingNightForDate.source]}
-                </strong>{" "}
-                برای این شب موجود است:{" "}
-                <span className="font-mono tabular-nums" dir="ltr">
-                  {toPersianDigits(existingNightForDate.bedtime)} →{" "}
-                  {toPersianDigits(existingNightForDate.wakeTime)}
-                </span>{" "}
-                ({formatSleepDurationPersian(existingNightForDate.durationMinutes)})
+          {/* Read-only Sleep as Android Status Block */}
+          {importedNightForDate ? (
+            <div className="rounded-xl border border-indigo-500/35 bg-indigo-500/8 p-3 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-bold text-indigo-400">
+                  داده خواب از {SOURCE_LABELS[importedNightForDate.source]}
+                </span>
+                <span
+                  className={`text-[11px] font-semibold ${
+                    importedNightForDate.experimentGroup === "6h"
+                      ? "text-amber-400"
+                      : importedNightForDate.experimentGroup === "7h"
+                        ? "text-emerald-400"
+                        : "text-zinc-400"
+                  }`}
+                >
+                  {importedNightForDate.experimentGroup === "6h"
+                    ? "گروه ۶ ساعته"
+                    : importedNightForDate.experimentGroup === "7h"
+                      ? "گروه ۷ ساعته"
+                      : "گروه سایر"}
+                </span>
               </div>
-              <label
-                className="flex items-center gap-2 text-[11px] cursor-pointer select-none"
-                style={{ color: fgMuted }}
-              >
-                <input
-                  type="checkbox"
-                  checked={applyManualTiming}
-                  onChange={(e) => setApplyManualTiming(e.target.checked)}
-                  className="accent-indigo-600 rounded"
-                />
-                <span>ویرایش دستی ساعت خواب و مدت روی همین رکورد</span>
-              </label>
+              <div className="text-xs font-mono tabular-nums flex flex-wrap items-center gap-x-2 gap-y-1" style={{ color: fg }}>
+                <span dir="ltr">
+                  {toPersianDigits(importedNightForDate.bedtime)} →{" "}
+                  {toPersianDigits(importedNightForDate.wakeTime)}
+                </span>
+                <span style={{ color: fgMuted }}>·</span>
+                <span className="font-bold">
+                  {formatSleepDurationPersian(importedNightForDate.durationMinutes)}
+                </span>
+              </div>
+              {importedNightForDate.note && (
+                <p className="text-[11px] leading-relaxed" style={{ color: fgMuted }}>
+                  یادداشت ثبت‌شده: {importedNightForDate.note}
+                </p>
+              )}
+              <p className="text-[11px]" style={{ color: fgMuted }}>
+                زمان و مدت خواب فقط از Sleep as Android خوانده می‌شود.
+              </p>
+            </div>
+          ) : (
+            <div
+              className="rounded-xl border p-3 space-y-2"
+              style={{ borderColor: hairline, backgroundColor: subSurfaceBg }}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="space-y-1">
+                  <p className="text-xs font-semibold" style={{ color: fg }}>
+                    رکورد خواب این تاریخ هنوز از Sleep as Android وارد نشده است
+                  </p>
+                  <p className="text-[11px] leading-relaxed" style={{ color: fgMuted }}>
+                    ورود ساعت و مدت خواب دستی غیرفعال است. می‌توانید همین الان معیارهای روزانه را ثبت کنید تا به‌محض همگام‌سازی Sleep as Android خودکار به شب این تاریخ وصل شوند.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => void handleNativeOneClickSync()}
+                  disabled={isSyncingNative}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-indigo-400 hover:underline cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3 w-3 ${isSyncingNative ? "animate-spin" : ""}`} />
+                  <span>دریافت از Sleep as Android</span>
+                </button>
+
+                {pendingCheckInForDate && (
+                  <div className="inline-flex items-center gap-1.5 text-[11px] text-amber-400">
+                    <span>چک‌این در انتظار ادغام</span>
+                    <button
+                      type="button"
+                      onClick={() => handleDeletePendingCheckIn(pendingCheckInForDate)}
+                      aria-label={`حذف چک‌این در انتظار ${toShamsiShort(pendingCheckInForDate.date)}`}
+                      className="p-1 rounded hover:bg-rose-500/15 text-zinc-400 hover:text-rose-400 transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
-          {/* Embedded 5-Round PVT Reaction Time Test */}
+          {/* 1. Morning Reaction Time Test (PVT / دیلی صبحگاه) */}
           <ReactionTimeTest
             key={selectedDate}
             savedResult={savedPvtForDate}
             onComplete={handleReactionTestComplete}
           />
 
-          <form onSubmit={handleSaveMorningCheckIn} className="space-y-4">
-            {/* Manual Timing (Always shown if no record exists, or when user opts to edit) */}
-            {(!existingNightForDate || applyManualTiming) && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold" style={{ color: fg }}>
-                    ساعت به خواب رفتن
-                  </label>
-                  <input
-                    type="text"
-                    dir="ltr"
-                    value={bedtime}
-                    onChange={(e) => setBedtime(e.target.value)}
-                    placeholder="23:30"
-                    className="w-full rounded-xl border px-3 py-2 text-sm font-mono tabular-nums text-center focus:outline-none focus:border-indigo-500"
-                    style={{ backgroundColor: inputBg, borderColor: hairline, color: fg }}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold" style={{ color: fg }}>
-                    مدت خواب (مثل ۶:۳۰)
-                  </label>
-                  <input
-                    type="text"
-                    dir="ltr"
-                    value={durationInput}
-                    onChange={(e) => setDurationInput(e.target.value)}
-                    placeholder="6:30"
-                    className="w-full rounded-xl border px-3 py-2 text-sm font-mono tabular-nums text-center focus:outline-none focus:border-indigo-500"
-                    style={{ backgroundColor: inputBg, borderColor: hairline, color: fg }}
-                  />
-                </div>
-              </div>
-            )}
-
-            {/* Sleep Latency (Minutes to fall asleep) */}
+          <form onSubmit={handleSaveDailyCheckIn} className="space-y-4">
+            {/* 2. Sleep Onset Latency Duration (دیوریشن به خواب رفتن) */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs">
                 <label className="font-semibold" style={{ color: fg }}>
-                  زمان تا به خواب رفتن (دقیقه)
+                  دیوریشن به خواب رفتن (دقیقه)
                 </label>
                 <span className="text-[11px]" style={{ color: fgMuted }}>
-                  فاصله دراز کشیدن تا خواب واقعی
+                  فاصله دراز کشیدن تا به خواب رفتن
                 </span>
               </div>
               <input
@@ -660,11 +657,11 @@ export default function SleepView() {
               </div>
             </div>
 
-            {/* Morning Alertness 1..10 */}
+            {/* 3. Daily Alertness Score 1..10 (امتیاز سرحالی روز) */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-semibold" style={{ color: fg }}>
-                  امتیاز سرحالی صبح (۱ تا ۱۰)
+                  امتیاز سرحالی روز (۱ تا ۱۰)
                 </span>
                 <span className="font-mono tabular-nums font-bold text-indigo-400">
                   {toPersianDigits(morningAlertness)} از ۱۰
@@ -692,67 +689,19 @@ export default function SleepView() {
               </div>
             </div>
 
-            {/* Timing preview strip */}
-            <div
-              className="rounded-xl border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
-              style={{ borderColor: hairline, backgroundColor: subSurfaceBg }}
-            >
-              <span className="font-mono tabular-nums" style={{ color: fgMuted }}>
-                بیداری:{" "}
-                <strong style={{ color: fg }}>{toPersianDigits(previewWakeTime)}</strong>
-                {previewDurationMinutes
-                  ? ` · ${formatSleepDurationPersian(previewDurationMinutes)}`
-                  : ""}
-              </span>
-              <span
-                className={`font-semibold ${
-                  effectiveGroup === "6h"
-                    ? "text-amber-400"
-                    : effectiveGroup === "7h"
-                      ? "text-emerald-400"
-                      : "text-zinc-400"
-                }`}
-              >
-                {effectiveGroup === "6h"
-                  ? "گروه ۶ ساعته"
-                  : effectiveGroup === "7h"
-                    ? "گروه ۷ ساعته"
-                    : "گروه سایر"}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="block text-[11px] font-medium" style={{ color: fgMuted }}>
-                  گروه آزمایش ۲۸ روزه
-                </label>
-                <select
-                  value={groupOverride}
-                  onChange={(e) =>
-                    setGroupOverride(e.target.value as "auto" | SleepExperimentGroup)
-                  }
-                  className="w-full rounded-xl border px-3 py-2 text-xs focus:outline-none focus:border-indigo-500"
-                  style={{ backgroundColor: inputBg, borderColor: hairline, color: fg }}
-                >
-                  <option value="auto">خودکار (بر اساس مدت خواب)</option>
-                  <option value="6h">گروه ۶ ساعته</option>
-                  <option value="7h">گروه ۷ ساعته</option>
-                  <option value="other">سایر</option>
-                </select>
-              </div>
-              <div className="space-y-1">
-                <label className="block text-[11px] font-medium" style={{ color: fgMuted }}>
-                  یادداشت کوتاه (اختیاری)
-                </label>
-                <input
-                  type="text"
-                  value={noteText}
-                  onChange={(e) => setNoteText(e.target.value)}
-                  placeholder="کافئین دیرهنگام، بیداری راحت..."
-                  className="w-full rounded-xl border px-3 py-2 text-xs focus:outline-none focus:border-indigo-500"
-                  style={{ backgroundColor: inputBg, borderColor: hairline, color: fg }}
-                />
-              </div>
+            {/* 4. Optional Daily Note */}
+            <div className="space-y-1">
+              <label className="block text-[11px] font-medium" style={{ color: fgMuted }}>
+                یادداشت کوتاه روزانه (اختیاری)
+              </label>
+              <input
+                type="text"
+                value={noteText}
+                onChange={(e) => setNoteText(e.target.value)}
+                placeholder="کافئین دیرهنگام، بیداری راحت، خستگی صبح..."
+                className="w-full rounded-xl border px-3 py-2 text-xs focus:outline-none focus:border-indigo-500"
+                style={{ backgroundColor: inputBg, borderColor: hairline, color: fg }}
+              />
             </div>
 
             <button
@@ -761,9 +710,9 @@ export default function SleepView() {
             >
               <Check className="h-4 w-4" />
               <span>
-                {existingNightForDate
-                  ? "ادغام چک‌این صبحگاهی روی رکورد این شب"
-                  : "ثبت خواب و چک‌این صبحگاهی"}
+                {importedNightForDate
+                  ? "ثبت معیارهای روزانه روی رکورد Sleep as Android"
+                  : "ثبت معیارهای روزانه (در انتظار Sleep as Android)"}
               </span>
             </button>
           </form>
@@ -887,6 +836,78 @@ export default function SleepView() {
             </p>
           </div>
 
+          {/* Pending Daily Check-Ins awaiting Sleep as Android sync */}
+          {pendingCheckIns.length > 0 && (
+            <div
+              className="rounded-2xl border overflow-hidden"
+              style={{ backgroundColor: surfaceBg, borderColor: hairline }}
+            >
+              <div
+                className="px-4 sm:px-5 py-3 border-b flex items-center justify-between gap-2"
+                style={{ borderColor: hairline }}
+              >
+                <h2 className="text-xs font-bold text-amber-400">
+                  ثبت‌های روزانه در انتظار دریافت Sleep as Android ({toPersianDigits(pendingCheckIns.length)})
+                </h2>
+                <span className="text-[11px]" style={{ color: fgMuted }}>
+                  به‌محض دریافت از Sleep as Android خودکار ادغام می‌شوند
+                </span>
+              </div>
+              <div className="divide-y" style={{ borderColor: hairline }}>
+                {pendingCheckIns.map((c) => {
+                  const isSelected = c.date === selectedDate;
+                  return (
+                    <div
+                      key={c.id}
+                      onClick={() => setSelectedDate(c.date)}
+                      className={`px-4 sm:px-5 py-3 flex items-start justify-between gap-3 transition-colors cursor-pointer ${
+                        isSelected ? "bg-indigo-500/8" : "hover:bg-white/[0.025]"
+                      }`}
+                      style={{ borderColor: hairline }}
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
+                          <span className="font-bold" style={{ color: fg }}>
+                            {toShamsiShort(c.date)}
+                          </span>
+                          <span className="text-[11px] font-mono tabular-nums" style={{ color: fgMuted }}>
+                            سرحالی: {toPersianDigits(c.morningAlertness)}/۱۰
+                          </span>
+                          {c.sleepLatencyMinutes !== undefined && (
+                            <span className="text-[11px] font-mono tabular-nums" style={{ color: fgMuted }}>
+                              · تاخیر خواب: {toPersianDigits(c.sleepLatencyMinutes)} دقیقه
+                            </span>
+                          )}
+                          {c.reactionTimeAvgMs !== undefined && (
+                            <span className="text-[11px] font-mono tabular-nums text-emerald-400">
+                              · واکنش: {toPersianDigits(c.reactionTimeAvgMs)}ms
+                            </span>
+                          )}
+                        </div>
+                        {c.note && (
+                          <p className="text-[11px]" style={{ color: fgMuted }}>
+                            {c.note}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeletePendingCheckIn(c);
+                        }}
+                        aria-label={`حذف ثبت روزانه ${toShamsiShort(c.date)}`}
+                        className="p-1.5 rounded-lg hover:bg-rose-500/15 text-zinc-400 hover:text-rose-400 transition-colors cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Recorded Nights Ledger */}
           <div
             className="rounded-2xl border overflow-hidden"
@@ -900,17 +921,17 @@ export default function SleepView() {
                 فهرست شب‌های ثبت‌شده ({toPersianDigits(logs.length)})
               </h2>
               <span className="text-[11px]" style={{ color: fgMuted }}>
-                برای ویرایش روی هر شب کلیک کنید
+                برای ویرایش معیارهای روزانه روی هر شب کلیک کنید
               </span>
             </div>
 
             {logs.length === 0 ? (
               <div className="p-8 text-center space-y-2">
                 <p className="text-xs font-medium" style={{ color: fgMuted }}>
-                  هنوز هیچ رکورد خوابی ثبت نشده است.
+                  هنوز هیچ رکورد خوابی از Sleep as Android وارد نشده است.
                 </p>
                 <p className="text-[11px]" style={{ color: fgMuted }}>
-                  روی دکمه «دریافت خودکار از Sleep as Android» بزنید یا اولین شب خود را در فرم کنار ثبت کنید.
+                  روی دکمه «دریافت خودکار از Sleep as Android» بزنید یا خروجی CSV/Automate را ایمپورت کنید.
                 </p>
               </div>
             ) : (
@@ -966,7 +987,7 @@ export default function SleepView() {
                           </span>
                         </div>
 
-                        {/* Morning Check-in Metrics */}
+                        {/* Daily Check-in Metrics */}
                         <div
                           className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono tabular-nums"
                           style={{ color: fgMuted }}

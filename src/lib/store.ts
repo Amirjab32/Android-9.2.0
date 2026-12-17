@@ -2821,6 +2821,7 @@ export const BACKUP_KEYS = [
   "focusflow_call_remote_lock",
   "focusflow_action_timeline",
   "focusflow_sleep_logs",
+  "focusflow_sleep_daily_checkins",
 ];
 
 const OBJECT_BACKUP_KEYS = new Set([

@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  SLEEP_DAILY_CHECKINS_KEY,
   SLEEP_LOGS_KEY,
   SLEEP_SYNC_NOTE_MARKER,
+  SleepDailyCheckInStore,
   SleepStore,
   classifySleepExperimentGroup,
   computeBedtimeFromWakeTimeAndDuration,
@@ -621,5 +623,94 @@ test("SleepStore.saveMorningCheckIn merges sleepLatencyMinutes, morningAlertness
   assert.equal(resync.logs[0].sleepLatencyMinutes, 18);
   assert.equal(resync.logs[0].reactionTimeAvgMs, 248);
 });
+
+test("SleepStore.saveDailyCheckIn stores pending daily metrics without fabricating manual sleep logs and auto-merges when Sleep as Android imports", () => {
+  resetStorage();
+  const targetDate = "2026-12-19";
+
+  // 1) Before Sleep as Android syncs, saving PVT + alertness + sleep latency must NOT create a fake manual SleepLog
+  const pvtOnly = SleepStore.saveDailyCheckIn({
+    date: targetDate,
+    morningAlertness: 8,
+    reactionTimeAvgMs: 262,
+    reactionTimeBestMs: 230,
+    reactionTimeLapses: 0,
+  });
+  assert.ok(pvtOnly && pvtOnly.status === "pending");
+  assert.equal(SleepStore.list().length, 0);
+  assert.equal(SleepDailyCheckInStore.list().length, 1);
+
+  const fullPending = SleepStore.saveDailyCheckIn({
+    date: targetDate,
+    sleepLatencyMinutes: 22,
+    morningAlertness: 9,
+    note: "دیر خوابم برد",
+  });
+  assert.ok(fullPending && fullPending.status === "pending");
+  assert.equal(SleepStore.list().length, 0);
+  assert.equal(fullPending.checkIn.reactionTimeAvgMs, 262);
+  assert.equal(fullPending.checkIn.sleepLatencyMinutes, 22);
+  assert.equal(fullPending.checkIn.morningAlertness, 9);
+
+  // Backup export/import preserves pending daily check-ins
+  const exportedRaw = exportDatabase();
+  const exported = JSON.parse(exportedRaw);
+  assert.equal(isEffectivelyEmptyForSync(exported), false);
+  assert.equal(exported[SLEEP_DAILY_CHECKINS_KEY].length, 1);
+
+  resetStorage();
+  assert.equal(importDatabase(exportedRaw, true), true);
+  assert.equal(SleepDailyCheckInStore.list().length, 1);
+
+  // 2) Now Sleep as Android imports the actual sleep session for targetDate
+  const imported = SleepStore.importLogs([
+    {
+      date: targetDate,
+      bedtime: "23:45",
+      wakeTime: "06:45",
+      durationMinutes: 420,
+      heartRateAvg: 56,
+      respiratoryRateAvg: 13.9,
+      calmSleepPct: 88,
+      deepSleepMinutes: 120,
+      source: "sleep_as_android_provider",
+    },
+  ]);
+
+  assert.equal(imported.added, 1);
+  assert.equal(SleepDailyCheckInStore.list().length, 0);
+  assert.equal(SleepStore.list().length, 1);
+
+  const mergedLog = SleepStore.list()[0];
+  assert.equal(mergedLog.source, "sleep_as_android_provider");
+  assert.equal(mergedLog.bedtime, "23:45");
+  assert.equal(mergedLog.durationMinutes, 420);
+  assert.equal(mergedLog.heartRateAvg, 56);
+  assert.equal(mergedLog.sleepLatencyMinutes, 22);
+  assert.equal(mergedLog.morningAlertness, 9);
+  assert.equal(mergedLog.reactionTimeAvgMs, 262);
+  assert.equal(mergedLog.reactionTimeBestMs, 230);
+  assert.equal(mergedLog.note, "دیر خوابم برد");
+
+  // 3) Tombstone ensures pending check-in stays cleared after sync with an older device
+  const now = Date.now();
+  const localWithTombstone = JSON.parse(exportDatabase());
+  const olderDevice = {
+    [SLEEP_DAILY_CHECKINS_KEY]: [
+      {
+        id: `chk_${targetDate}`,
+        date: targetDate,
+        morningAlertness: 9,
+        sleepLatencyMinutes: 22,
+        updated_at: now - 10_000,
+      },
+    ],
+    _last_modified: now - 10_000,
+  };
+  const synced = buildMergedDatabase(localWithTombstone, olderDevice, now);
+  assert.equal(synced[SLEEP_DAILY_CHECKINS_KEY].length, 0);
+  assert.equal(synced[SLEEP_LOGS_KEY].length, 1);
+});
+
 
 

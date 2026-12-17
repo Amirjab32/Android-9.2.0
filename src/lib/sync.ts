@@ -85,6 +85,7 @@ const GENERAL_ENTITY_ARRAY_KEYS = [
   "focusflow_call_scenarios",
   "focusflow_planner_presets",
   "focusflow_sleep_logs",
+  "focusflow_sleep_daily_checkins",
 ] as const;
 
 const OBJECT_SETTINGS_KEYS = [
@@ -172,6 +173,7 @@ function isDatabaseEmpty(data: any): boolean {
     "focusflow_planner",
     "focusflow_planner_presets",
     "focusflow_sleep_logs",
+    "focusflow_sleep_daily_checkins",
     ACTION_TIMELINE_KEY,
   ];
   for (const key of userKeys) {
@@ -211,6 +213,7 @@ export function isEffectivelyEmptyForSync(data: any): boolean {
     "focusflow_going_up_evaluated_days",
     "focusflow_planner_presets",
     "focusflow_sleep_logs",
+    "focusflow_sleep_daily_checkins",
     ACTION_TIMELINE_KEY,
   ];
 
@@ -273,6 +276,7 @@ export function calculateDatabaseItemCount(data: any): number {
     "focusflow_planner",
     "focusflow_planner_presets",
     "focusflow_sleep_logs",
+    "focusflow_sleep_daily_checkins",
     ACTION_TIMELINE_KEY,
   ];
   for (const key of arrayKeys) {
@@ -313,6 +317,7 @@ export function calculateEffectiveItemCount(data: any): number {
     "focusflow_going_up_evaluated_days",
     "focusflow_planner_presets",
     "focusflow_sleep_logs",
+    "focusflow_sleep_daily_checkins",
     ACTION_TIMELINE_KEY,
   ];
   for (const key of keys) {

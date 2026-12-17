@@ -150,7 +150,8 @@ async function startServer() {
       "focusflow_planner",
       "focusflow_planner_presets",
       "focusflow_action_timeline",
-      "focusflow_sleep_logs"
+      "focusflow_sleep_logs",
+      "focusflow_sleep_daily_checkins"
     ];
     for (const key of userKeys) {
       const val = data[key];

@@ -21,6 +21,7 @@ import {
 } from "./shamsi";
 
 export const SLEEP_LOGS_KEY = "focusflow_sleep_logs";
+export const SLEEP_DAILY_CHECKINS_KEY = "focusflow_sleep_daily_checkins";
 export const SLEEP_SYNC_NOTE_TAG = "sleep_as_android_sync";
 export const SLEEP_SYNC_NOTE_MARKER = "#sleep_as_android_sync";
 export const SLEEP_SYNC_NOTE_TITLE = "گزارش ساختاریافته خواب (Sleep as Android)";
@@ -64,6 +65,18 @@ export interface SleepLog {
   morningAlertness: number; // 1..10
   source: SleepLogSource;
   experimentGroup: SleepExperimentGroup;
+  note?: string;
+  updated_at: number;
+}
+
+export interface DailyMorningCheckIn {
+  id: string; // chk_YYYY-MM-DD
+  date: string; // Wake-up Gregorian date YYYY-MM-DD
+  sleepLatencyMinutes?: number;
+  morningAlertness: number; // 1..10
+  reactionTimeAvgMs?: number;
+  reactionTimeBestMs?: number;
+  reactionTimeLapses?: number;
   note?: string;
   updated_at: number;
 }
@@ -527,13 +540,30 @@ function bedtimeCircularDiffMinutes(a: string, b: string): number | null {
   return Math.min(diff, 1440 - diff);
 }
 
-function isImportedSleepSource(source: SleepLogSource): boolean {
+export function isImportedSleepSource(source: SleepLogSource): boolean {
   return (
     source === "sleep_as_android_provider" ||
     source === "sleep_as_android_csv" ||
     source === "automate" ||
     source === "health_connect"
   );
+}
+
+export function findImportedSleepLogForDate(
+  logs: ReadonlyArray<SleepLog>,
+  date: string
+): SleepLog | null {
+  const candidates = logs.filter(
+    (l) => l.date === date && isImportedSleepSource(l.source)
+  );
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    if (a.durationMinutes !== b.durationMinutes) {
+      return b.durationMinutes - a.durationMinutes;
+    }
+    return b.updated_at - a.updated_at;
+  });
+  return candidates[0];
 }
 
 export function findMatchingNightLogForQuickSave(
@@ -586,12 +616,210 @@ export interface QuickSleepMergeInput {
   durationMinutes?: number;
   applyManualTiming?: boolean;
   morningAlertness?: number;
-  sleepLatencyMinutes?: number;
+  sleepLatencyMinutes?: number | null;
   reactionTimeAvgMs?: number;
   reactionTimeBestMs?: number;
   reactionTimeLapses?: number;
   experimentGroup?: "auto" | SleepExperimentGroup;
   note?: string;
+}
+
+function dailyCheckInIdForDate(date: string): string {
+  return `chk_${date}`;
+}
+
+function sanitizeDailyMorningCheckIn(
+  raw: Partial<DailyMorningCheckIn> | null | undefined
+): DailyMorningCheckIn | null {
+  if (!raw || typeof raw !== "object") return null;
+  const date = isIsoDate(raw.date) ? raw.date.trim() : "";
+  if (!date) return null;
+
+  const sleepLatencyMinutes = sanitizeOptionalNumber(raw.sleepLatencyMinutes, {
+    min: 0,
+    max: 360,
+  });
+  const reactionTimeAvgMs = sanitizeOptionalNumber(raw.reactionTimeAvgMs, {
+    min: 50,
+    max: 5000,
+  });
+  const reactionTimeBestMs = sanitizeOptionalNumber(raw.reactionTimeBestMs, {
+    min: 50,
+    max: 5000,
+  });
+  const reactionTimeLapses = sanitizeOptionalNumber(raw.reactionTimeLapses, {
+    min: 0,
+    max: 50,
+  });
+  const morningAlertness = clampMorningAlertness(raw.morningAlertness, 7);
+  const note =
+    typeof raw.note === "string" && raw.note.trim() ? raw.note.trim() : undefined;
+  const updated_at =
+    Number.isFinite(Number(raw.updated_at)) && Number(raw.updated_at) > 0
+      ? Number(raw.updated_at)
+      : Date.now();
+
+  return {
+    id: dailyCheckInIdForDate(date),
+    date,
+    ...(sleepLatencyMinutes !== undefined ? { sleepLatencyMinutes } : {}),
+    morningAlertness,
+    ...(reactionTimeAvgMs !== undefined ? { reactionTimeAvgMs } : {}),
+    ...(reactionTimeBestMs !== undefined ? { reactionTimeBestMs } : {}),
+    ...(reactionTimeLapses !== undefined ? { reactionTimeLapses } : {}),
+    ...(note ? { note } : {}),
+    updated_at,
+  };
+}
+
+function readRawDailyCheckIns(): DailyMorningCheckIn[] {
+  if (typeof localStorage === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(SLEEP_DAILY_CHECKINS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const byDate = new Map<string, DailyMorningCheckIn>();
+    for (const item of parsed) {
+      const clean = sanitizeDailyMorningCheckIn(item);
+      if (!clean) continue;
+      const prev = byDate.get(clean.date);
+      if (!prev || clean.updated_at >= prev.updated_at) {
+        byDate.set(clean.date, clean);
+      }
+    }
+    return Array.from(byDate.values()).sort((a, b) => b.date.localeCompare(a.date));
+  } catch {
+    return [];
+  }
+}
+
+function writeRawDailyCheckIns(items: DailyMorningCheckIn[], silent: boolean = false): void {
+  if (typeof localStorage === "undefined") return;
+  localStorage.setItem(SLEEP_DAILY_CHECKINS_KEY, JSON.stringify(items));
+  if (!silent) {
+    markLocalModified(SLEEP_DAILY_CHECKINS_KEY);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(SLEEP_DATA_UPDATED_EVENT));
+      window.dispatchEvent(
+        new CustomEvent("focusflow-data-changed", {
+          detail: { key: SLEEP_DAILY_CHECKINS_KEY },
+        })
+      );
+    }
+  }
+}
+
+export const SleepDailyCheckInStore = {
+  list(): DailyMorningCheckIn[] {
+    return readRawDailyCheckIns();
+  },
+  getByDate(date: string): DailyMorningCheckIn | null {
+    if (!isIsoDate(date)) return null;
+    return readRawDailyCheckIns().find((c) => c.date === date.trim()) || null;
+  },
+  upsert(input: {
+    date: string;
+    sleepLatencyMinutes?: number | null;
+    morningAlertness?: number;
+    reactionTimeAvgMs?: number;
+    reactionTimeBestMs?: number;
+    reactionTimeLapses?: number;
+    note?: string;
+  }): DailyMorningCheckIn | null {
+    if (!isIsoDate(input.date)) return null;
+    const date = input.date.trim();
+    const current = readRawDailyCheckIns();
+    const existing = current.find((c) => c.date === date) || null;
+
+    const incomingNote = typeof input.note === "string" ? input.note.trim() : "";
+    let nextNote = existing?.note;
+    if (incomingNote) {
+      if (existing?.note && existing.note.trim()) {
+        nextNote = existing.note.includes(incomingNote)
+          ? existing.note
+          : `${existing.note.trim()} | ${incomingNote}`;
+      } else {
+        nextNote = incomingNote;
+      }
+    }
+
+    const nextLatency =
+      input.sleepLatencyMinutes === null
+        ? undefined
+        : input.sleepLatencyMinutes !== undefined
+          ? input.sleepLatencyMinutes
+          : existing?.sleepLatencyMinutes;
+
+    const clean = sanitizeDailyMorningCheckIn({
+      id: dailyCheckInIdForDate(date),
+      date,
+      sleepLatencyMinutes: nextLatency,
+      morningAlertness:
+        input.morningAlertness !== undefined
+          ? input.morningAlertness
+          : existing?.morningAlertness ?? 7,
+      reactionTimeAvgMs:
+        input.reactionTimeAvgMs !== undefined
+          ? input.reactionTimeAvgMs
+          : existing?.reactionTimeAvgMs,
+      reactionTimeBestMs:
+        input.reactionTimeBestMs !== undefined
+          ? input.reactionTimeBestMs
+          : existing?.reactionTimeBestMs,
+      reactionTimeLapses:
+        input.reactionTimeLapses !== undefined
+          ? input.reactionTimeLapses
+          : existing?.reactionTimeLapses,
+      note: nextNote,
+      updated_at: Date.now(),
+    });
+    if (!clean) return null;
+
+    const next = [clean, ...current.filter((c) => c.date !== date)].sort((a, b) =>
+      b.date.localeCompare(a.date)
+    );
+    writeRawDailyCheckIns(next);
+    return clean;
+  },
+  deleteByDate(date: string, options?: { silent?: boolean }): void {
+    if (!isIsoDate(date)) return;
+    const cleanDate = date.trim();
+    const current = readRawDailyCheckIns();
+    const next = current.filter((c) => c.date !== cleanDate);
+    if (next.length === current.length) return;
+    recordDeletedItem(SLEEP_DAILY_CHECKINS_KEY, dailyCheckInIdForDate(cleanDate));
+    writeRawDailyCheckIns(next, options?.silent);
+  },
+};
+
+function mergePendingCheckInIntoSleepLog(
+  log: SleepLog,
+  pending: DailyMorningCheckIn
+): SleepLog {
+  const combinedNote = (() => {
+    const base = log.note?.trim() || "";
+    const extra = pending.note?.trim() || "";
+    if (!extra) return log.note;
+    if (!base) return extra;
+    return base.includes(extra) ? base : `${base} | ${extra}`;
+  })();
+
+  const resolvedAlertness =
+    !isImportedSleepSource(log.source) && log.morningAlertness !== 5
+      ? log.morningAlertness
+      : pending.morningAlertness;
+
+  return {
+    ...log,
+    sleepLatencyMinutes: pending.sleepLatencyMinutes ?? log.sleepLatencyMinutes,
+    reactionTimeAvgMs: pending.reactionTimeAvgMs ?? log.reactionTimeAvgMs,
+    reactionTimeBestMs: pending.reactionTimeBestMs ?? log.reactionTimeBestMs,
+    reactionTimeLapses: pending.reactionTimeLapses ?? log.reactionTimeLapses,
+    morningAlertness: resolvedAlertness,
+    ...(combinedNote ? { note: combinedNote } : {}),
+    updated_at: Math.max(log.updated_at, pending.updated_at, Date.now()),
+  };
 }
 
 function mergeSleepLogPair(existing: SleepLog, incoming: SleepLog): SleepLog {
@@ -839,6 +1067,18 @@ export const SleepStore = {
       next = [saved, ...current];
     }
 
+    if (isImportedSleepSource(saved.source)) {
+      const pending = SleepDailyCheckInStore.getByDate(saved.date);
+      if (pending) {
+        saved = mergePendingCheckInIntoSleepLog(saved, pending);
+        const idxToReplace = next.findIndex((l) => l.id === saved.id);
+        if (idxToReplace !== -1) {
+          next[idxToReplace] = saved;
+        }
+        SleepDailyCheckInStore.deleteByDate(saved.date, { silent: true });
+      }
+    }
+
     next.sort((a, b) => {
       if (a.date !== b.date) return b.date.localeCompare(a.date);
       if (a.bedtime !== b.bedtime) return b.bedtime.localeCompare(a.bedtime);
@@ -946,6 +1186,13 @@ export const SleepStore = {
       }
     }
 
+    const nextLatency =
+      input.sleepLatencyMinutes === null
+        ? undefined
+        : input.sleepLatencyMinutes !== undefined
+          ? input.sleepLatencyMinutes
+          : existing.sleepLatencyMinutes;
+
     return SleepStore.update(
       existing.id,
       {
@@ -953,10 +1200,7 @@ export const SleepStore = {
         wakeTime: nextWakeTime,
         durationMinutes: nextDuration,
         morningAlertness: nextAlertness,
-        sleepLatencyMinutes:
-          input.sleepLatencyMinutes !== undefined
-            ? input.sleepLatencyMinutes
-            : existing.sleepLatencyMinutes,
+        sleepLatencyMinutes: nextLatency,
         reactionTimeAvgMs:
           input.reactionTimeAvgMs !== undefined
             ? input.reactionTimeAvgMs
@@ -976,13 +1220,57 @@ export const SleepStore = {
       options
     );
   },
+  saveDailyCheckIn(input: {
+    date: string;
+    sleepLatencyMinutes?: number | null;
+    morningAlertness?: number;
+    reactionTimeAvgMs?: number;
+    reactionTimeBestMs?: number;
+    reactionTimeLapses?: number;
+    note?: string;
+  }):
+    | { status: "merged"; log: SleepLog }
+    | { status: "pending"; checkIn: DailyMorningCheckIn }
+    | null {
+    if (!isIsoDate(input.date)) return null;
+    const cleanDate = input.date.trim();
+    const logs = readRawSleepLogs();
+    const matchedImported = findImportedSleepLogForDate(logs, cleanDate);
+
+    if (matchedImported) {
+      const updated = SleepStore.mergeQuickUpdate(matchedImported.id, {
+        applyManualTiming: false,
+        morningAlertness: input.morningAlertness,
+        sleepLatencyMinutes: input.sleepLatencyMinutes,
+        reactionTimeAvgMs: input.reactionTimeAvgMs,
+        reactionTimeBestMs: input.reactionTimeBestMs,
+        reactionTimeLapses: input.reactionTimeLapses,
+        note: input.note,
+      });
+      if (!updated) return null;
+      SleepDailyCheckInStore.deleteByDate(cleanDate);
+      return { status: "merged", log: updated };
+    }
+
+    const checkIn = SleepDailyCheckInStore.upsert({
+      date: cleanDate,
+      sleepLatencyMinutes: input.sleepLatencyMinutes,
+      morningAlertness: input.morningAlertness,
+      reactionTimeAvgMs: input.reactionTimeAvgMs,
+      reactionTimeBestMs: input.reactionTimeBestMs,
+      reactionTimeLapses: input.reactionTimeLapses,
+      note: input.note,
+    });
+    if (!checkIn) return null;
+    return { status: "pending", checkIn };
+  },
   saveMorningCheckIn(input: {
     date: string;
     bedtime?: string;
     wakeTime?: string;
     durationMinutes?: number;
     applyManualTiming?: boolean;
-    sleepLatencyMinutes?: number;
+    sleepLatencyMinutes?: number | null;
     morningAlertness?: number;
     reactionTimeAvgMs?: number;
     reactionTimeBestMs?: number;
@@ -993,7 +1281,7 @@ export const SleepStore = {
     const logs = readRawSleepLogs();
     const matched = findMatchingNightLogForQuickSave(logs, input.date, input.bedtime);
     if (matched) {
-      return SleepStore.mergeQuickUpdate(matched.id, {
+      const updated = SleepStore.mergeQuickUpdate(matched.id, {
         bedtime: input.bedtime,
         wakeTime: input.wakeTime,
         durationMinutes: input.durationMinutes,
@@ -1006,35 +1294,23 @@ export const SleepStore = {
         experimentGroup: input.experimentGroup,
         note: input.note,
       });
+      if (updated) {
+        SleepDailyCheckInStore.deleteByDate(input.date);
+      }
+      return updated;
     }
 
-    const normalizedBedtime = normalizeHHmm(input.bedtime || "23:30", "23:30");
-    const durationMinutes =
-      typeof input.durationMinutes === "number" &&
-      Number.isFinite(input.durationMinutes) &&
-      input.durationMinutes > 0
-        ? Math.round(input.durationMinutes)
-        : input.wakeTime
-          ? computeDurationFromBedtimeAndWakeTime(normalizedBedtime, input.wakeTime)
-          : 390;
-
-    return SleepStore.create({
+    // Sleep timings must only come from Sleep as Android; persist manual morning metrics as pending until sync
+    SleepDailyCheckInStore.upsert({
       date: input.date,
-      bedtime: normalizedBedtime,
-      wakeTime: input.wakeTime,
-      durationMinutes,
-      morningAlertness: input.morningAlertness ?? 5,
       sleepLatencyMinutes: input.sleepLatencyMinutes,
+      morningAlertness: input.morningAlertness,
       reactionTimeAvgMs: input.reactionTimeAvgMs,
       reactionTimeBestMs: input.reactionTimeBestMs,
       reactionTimeLapses: input.reactionTimeLapses,
-      source: "manual",
-      experimentGroup:
-        input.experimentGroup && input.experimentGroup !== "auto"
-          ? input.experimentGroup
-          : classifySleepExperimentGroup(durationMinutes),
       note: input.note,
     });
+    return null;
   },
   delete(id: string, _options?: { skipNoteSync?: boolean }): void {
     const current = readRawSleepLogs();
@@ -1057,6 +1333,7 @@ export const SleepStore = {
     let updated = 0;
     let skipped = 0;
     const now = Date.now();
+    const mutatedKeys = new Set<string>();
 
     for (const raw of inputs) {
       const clean = sanitizeSleepLog({
@@ -1071,6 +1348,7 @@ export const SleepStore = {
       const existing = byDedupKey.get(key);
       if (!existing) {
         byDedupKey.set(key, clean);
+        mutatedKeys.add(key);
         added += 1;
       } else {
         const merged = mergeSleepLogPair(existing, clean);
@@ -1102,11 +1380,29 @@ export const SleepStore = {
           merged.experimentGroup !== existing.experimentGroup;
         if (changed) {
           byDedupKey.set(key, merged);
+          mutatedKeys.add(key);
           updated += 1;
         } else {
           skipped += 1;
         }
       }
+    }
+
+    // Auto-merge any pending daily manual check-ins onto imported Sleep as Android records
+    let pendingApplied = false;
+    const pendingCheckIns = readRawDailyCheckIns();
+    for (const pending of pendingCheckIns) {
+      const target = findImportedSleepLogForDate(Array.from(byDedupKey.values()), pending.date);
+      if (!target) continue;
+      const targetKey = sleepDedupKey(target);
+      const mergedWithPending = mergePendingCheckInIntoSleepLog(target, pending);
+      byDedupKey.set(targetKey, mergedWithPending);
+      if (!mutatedKeys.has(targetKey)) {
+        updated += 1;
+        if (skipped > 0) skipped -= 1;
+      }
+      pendingApplied = true;
+      SleepDailyCheckInStore.deleteByDate(pending.date, { silent: true });
     }
 
     const next = Array.from(byDedupKey.values()).sort((a, b) => {
@@ -1115,7 +1411,7 @@ export const SleepStore = {
       return b.updated_at - a.updated_at;
     });
 
-    if (added > 0 || updated > 0) {
+    if (added > 0 || updated > 0 || pendingApplied) {
       writeRawSleepLogs(next);
     }
 
@@ -2439,6 +2735,24 @@ export function formatSleepBriefingSection(options?: {
           `    • ${toShamsiShort(l.date)} (${l.date}) [${l.experimentGroup} | ${l.source}]: خواب ${l.bedtime}->${l.wakeTime} (${l.durationMinutes}د${deepPart}${remPart}${lightPart}${cyclePart}${hrPart}${rrPart}${spo2Part}${actPart}) | سرحالی=${l.morningAlertness}/10${latencyPart}${pvtPart} | ${plannerPart}${l.note ? ` | یادداشت="${l.note}"` : ""}`
         );
       }
+    }
+  }
+
+  const pendingInWindow = readRawDailyCheckIns().filter(
+    (c) => c.date >= corr.startDate && c.date <= corr.endDate
+  );
+  if (pendingInWindow.length > 0) {
+    lines.push("  - معیارهای روزانه ثبت‌شده در انتظار دریافت Sleep as Android:");
+    for (const c of pendingInWindow.slice(0, 7)) {
+      const latPart =
+        c.sleepLatencyMinutes !== undefined ? ` | latency=${c.sleepLatencyMinutes}m` : "";
+      const pvtPart =
+        c.reactionTimeAvgMs !== undefined
+          ? ` | PVT=${c.reactionTimeAvgMs}ms (best=${c.reactionTimeBestMs ?? "—"}ms, lapses=${c.reactionTimeLapses ?? 0})`
+          : "";
+      lines.push(
+        `    • ${toShamsiShort(c.date)} (${c.date}) [pending_sleep_sync]: سرحالی=${c.morningAlertness}/10${latPart}${pvtPart}${c.note ? ` | یادداشت="${c.note}"` : ""}`
+      );
     }
   }
 
